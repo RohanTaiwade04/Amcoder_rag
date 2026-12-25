@@ -14,80 +14,14 @@ import shelve
 import time
 import random
 
-# ── Load API key ──────────────────────────────────────────────────────────────
+#  Load API key 
 load_dotenv()
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "")
-
-
-class CachingEmbeddings:
-    """Wraps a LangChain-style embeddings object with on-disk caching
-    and exponential-backoff retries for quota errors.
-    """
-    def __init__(self, base_embeddings, cache_path=".embeddings_cache"):
-        self.base = base_embeddings
-        self.cache_path = cache_path
-
-    def _key(self, text: str) -> str:
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-    def _embed_with_retries(self, text: str, retries: int = 5):
-        for attempt in range(retries):
-            try:
-                res = self.base.embed_documents([text])
-                if isinstance(res, list) and len(res) == 1:
-                    return res[0]
-                return res
-            except Exception as e:
-                msg = str(e).lower()
-                if 'resource_exhausted' in msg or 'quota' in msg or '429' in msg:
-                    delay = (2 ** attempt) + random.random()
-                    time.sleep(delay)
-                    continue
-                raise
-        raise RuntimeError('Embedding failed after retries')
-
-    def embed_documents(self, texts):
-        results = []
-        with shelve.open(self.cache_path) as db:
-            for t in texts:
-                k = self._key(t)
-                if k in db:
-                    results.append(db[k])
-                    continue
-                vec = self._embed_with_retries(t)
-                db[k] = vec
-                results.append(vec)
-        return results
-    
-    def embed_query(self, text: str):
-        # Delegate to base embed_query if available, otherwise fall back to embed_documents
-        if hasattr(self.base, 'embed_query'):
-            # no caching for queries
-            for attempt in range(5):
-                try:
-                    return self.base.embed_query(text)
-                except Exception as e:
-                    msg = str(e).lower()
-                    if 'resource_exhausted' in msg or 'quota' in msg or '429' in msg:
-                        delay = (2 ** attempt) + random.random()
-                        time.sleep(delay)
-                        continue
-                    raise
-            raise RuntimeError('embed_query failed after retries')
-        # fallback
-        vec = self._embed_with_retries(text)
-        return vec
-
-    def __call__(self, texts):
-        # Some libraries call the embeddings object directly. Support that.
-        if isinstance(texts, (list, tuple)):
-            return self.embed_documents(texts)
-        return self.embed_query(texts)
 
 # ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(page_title="DocMind – Chat with your PDF", page_icon="📄", layout="wide")
 
-# ── Custom CSS ────────────────────────────────────────────────────────────────
+#  Custom CSS 
 st.markdown("""
 <style>
     .stApp { background-color: #0f1117; }
@@ -114,12 +48,12 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# ── Session state ─────────────────────────────────────────────────────────────
+#  Session state 
 for key, val in [("chat_history", []), ("chain", None), ("doc_name", None)]:
     if key not in st.session_state:
         st.session_state[key] = val
 
-# ── Sidebar ───────────────────────────────────────────────────────────────────
+#  Sidebar 
 with st.sidebar:
     st.markdown("## 📄 DocMind")
     st.markdown("### 📚 How it works")
@@ -140,7 +74,7 @@ with st.sidebar:
             st.session_state.doc_name = None
             st.rerun()
 
-# ── Main UI ───────────────────────────────────────────────────────────────────
+#  Main UI 
 st.markdown("# 📄 DocMind")
 st.markdown("### Chat with your PDF using LangChain + Gemini ⚡")
 st.divider()
@@ -149,7 +83,7 @@ if not GOOGLE_API_KEY:
     st.error("⚠️ API key not found! Create a `.env` file with `GOOGLE_API_KEY=AIza...`")
     st.stop()
 
-# ── PDF Upload ────────────────────────────────────────────────────────────────
+#  PDF Upload 
 if not st.session_state.chain:
     uploaded_file = st.file_uploader("Upload a PDF to get started", type=["pdf"])
 
@@ -226,7 +160,7 @@ if not st.session_state.chain:
         </div>
         """, unsafe_allow_html=True)
 
-# ── Chat ──────────────────────────────────────────────────────────────────────
+#  Chat 
 if st.session_state.chain:
     st.markdown(f"""
     <div class="status-box">
