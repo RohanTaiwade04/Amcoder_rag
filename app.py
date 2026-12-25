@@ -5,13 +5,84 @@ from langchain_community.vectorstores import FAISS
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain_classic.chains import ConversationalRetrievalChain
 from langchain_classic.memory import ConversationBufferMemory
+from langchain_core.runnables import RunnableLambda
 import tempfile
 import os
 from dotenv import load_dotenv
+import hashlib
+import shelve
+import time
+import random
 
 # ── Load API key ──────────────────────────────────────────────────────────────
 load_dotenv()
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "")
+
+
+class CachingEmbeddings:
+    """Wraps a LangChain-style embeddings object with on-disk caching
+    and exponential-backoff retries for quota errors.
+    """
+    def __init__(self, base_embeddings, cache_path=".embeddings_cache"):
+        self.base = base_embeddings
+        self.cache_path = cache_path
+
+    def _key(self, text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def _embed_with_retries(self, text: str, retries: int = 5):
+        for attempt in range(retries):
+            try:
+                res = self.base.embed_documents([text])
+                if isinstance(res, list) and len(res) == 1:
+                    return res[0]
+                return res
+            except Exception as e:
+                msg = str(e).lower()
+                if 'resource_exhausted' in msg or 'quota' in msg or '429' in msg:
+                    delay = (2 ** attempt) + random.random()
+                    time.sleep(delay)
+                    continue
+                raise
+        raise RuntimeError('Embedding failed after retries')
+
+    def embed_documents(self, texts):
+        results = []
+        with shelve.open(self.cache_path) as db:
+            for t in texts:
+                k = self._key(t)
+                if k in db:
+                    results.append(db[k])
+                    continue
+                vec = self._embed_with_retries(t)
+                db[k] = vec
+                results.append(vec)
+        return results
+    
+    def embed_query(self, text: str):
+        # Delegate to base embed_query if available, otherwise fall back to embed_documents
+        if hasattr(self.base, 'embed_query'):
+            # no caching for queries
+            for attempt in range(5):
+                try:
+                    return self.base.embed_query(text)
+                except Exception as e:
+                    msg = str(e).lower()
+                    if 'resource_exhausted' in msg or 'quota' in msg or '429' in msg:
+                        delay = (2 ** attempt) + random.random()
+                        time.sleep(delay)
+                        continue
+                    raise
+            raise RuntimeError('embed_query failed after retries')
+        # fallback
+        vec = self._embed_with_retries(text)
+        return vec
+
+    def __call__(self, texts):
+        # Some libraries call the embeddings object directly. Support that.
+        if isinstance(texts, (list, tuple)):
+            return self.embed_documents(texts)
+        return self.embed_query(texts)
 
 # ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(page_title="DocMind – Chat with your PDF", page_icon="📄", layout="wide")
@@ -98,22 +169,39 @@ if not st.session_state.chain:
 
             progress.progress(55, text="⚡ Embedding with Gemini (fast!)...")
             # Gemini embeddings — fast, no local model download!
-            embeddings = GoogleGenerativeAIEmbeddings(
+            base_embeddings = GoogleGenerativeAIEmbeddings(
                 model="gemini-embedding-2-preview",
                 google_api_key=GOOGLE_API_KEY
             )
+            embeddings = CachingEmbeddings(base_embeddings, cache_path=".embeddings_cache")
             vectorstore = FAISS.from_documents(chunks, embeddings)
 
             progress.progress(80, text="🧠 Building Q&A chain...")
             memory = ConversationBufferMemory(
                 memory_key="chat_history", return_messages=True, output_key="answer"
             )
-            llm = ChatGoogleGenerativeAI(
+            base_llm = ChatGoogleGenerativeAI(
                 model="gemini-2.5-flash",
                 google_api_key=GOOGLE_API_KEY,
                 temperature=0.3,
                 convert_system_message_to_human=True
             )
+
+            def invoke_with_retries(prompt, **kwargs):
+                for attempt in range(5):
+                    try:
+                        return base_llm.invoke(prompt, **kwargs)
+                    except Exception as e:
+                        msg = str(e).lower()
+                        if 'resource_exhausted' in msg or 'quota' in msg or '429' in msg:
+                            delay = (2 ** attempt) + random.random()
+                            time.sleep(delay)
+                            continue
+                        raise
+                raise RuntimeError('LLM call failed after retries')
+
+            llm = RunnableLambda(invoke_with_retries)
+
             st.session_state.chain = ConversationalRetrievalChain.from_llm(
                 llm=llm,
                 retriever=vectorstore.as_retriever(search_kwargs={"k": 4}),
