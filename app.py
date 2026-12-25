@@ -18,6 +18,48 @@ import random
 load_dotenv()
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "")
 
+class CachingEmbeddings:
+    def __init__(self, embeddings, cache_path=".embeddings_cache"):
+        self.embeddings = embeddings
+        self.cache_path = cache_path
+
+    def embed_documents(self, texts):
+        results = []
+
+        with shelve.open(self.cache_path) as cache:
+            missing_texts = []
+            missing_indices = []
+
+            for index, text in enumerate(texts):
+                key = hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+                if key in cache:
+                    results.append(cache[key])
+                else:
+                    results.append(None)
+                    missing_texts.append(text)
+                    missing_indices.append((index, key))
+
+            if missing_texts:
+                new_embeddings = self.embeddings.embed_documents(missing_texts)
+
+                for (index, key), embedding in zip(missing_indices, new_embeddings):
+                    cache[key] = embedding
+                    results[index] = embedding
+
+        return results
+
+    def embed_query(self, text):
+        key = hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+        with shelve.open(self.cache_path) as cache:
+            if key in cache:
+                return cache[key]
+
+            embedding = self.embeddings.embed_query(text)
+            cache[key] = embedding
+            return embedding
+
 # ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(page_title="DocMind – Chat with your PDF", page_icon="📄", layout="wide")
 
